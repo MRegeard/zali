@@ -1,6 +1,5 @@
 const std = @import("std");
 const testing = std.testing;
-const Fraction = @import("fraction.zig").Fraction;
 const dim = @import("dim.zig");
 const Exponent = dim.Exponent;
 const ExponentInt = dim.ExponentInt;
@@ -37,7 +36,8 @@ pub const SymbolTerm = struct {
     // The integer part before any '/' is the numerator; the part after is the
     // denominator (default 1). The result is reduced before returning.
     fn parseExponent(string: []const u8) !Exponent {
-        var result = Exponent.initInt(1);
+        var num: ExponentInt = 1;
+        var denum: ExponentInt = 1;
         var str_pos: usize = 0;
         var is_num: bool = true;
         loop: while (str_pos < string.len) {
@@ -49,27 +49,17 @@ pub const SymbolTerm = struct {
                 },
                 else => {
                     if (is_num) {
-                        const slash_pos = std.mem.indexOfScalarPos(u8, string, str_pos, '/');
-                        if (slash_pos) |idx| {
-                            const num: ExponentInt = try std.fmt.parseInt(ExponentInt, string[str_pos..idx], 10);
-                            result.num = num;
-                            str_pos = idx;
-                        } else {
-                            const num: ExponentInt = try std.fmt.parseInt(ExponentInt, string[str_pos..], 10);
-                            result.num = num;
-                            str_pos = string.len;
-                        }
+                        const end = std.mem.indexOfScalarPos(u8, string, str_pos, '/') orelse string.len;
+                        num = try std.fmt.parseInt(ExponentInt, string[str_pos..end], 10);
+                        str_pos = end;
                     } else {
-                        const denum: ExponentInt = try std.fmt.parseInt(ExponentInt, string[str_pos..], 10);
-                        std.debug.assert(denum != 0);
-                        result.denum = denum;
+                        denum = try std.fmt.parseInt(ExponentInt, string[str_pos..], 10);
                         break :loop;
                     }
                 },
             }
         }
-        result.reduceInPlace();
-        return result;
+        return Exponent.init(num, denum);
     }
 
     /// `std.fmt` formatting hook. Prints just the symbol when the exponent is 1
@@ -92,15 +82,42 @@ pub const SymbolTerm = struct {
 /// scale them for powers and roots. Terms with a resulting exponent of zero are
 /// dropped automatically.
 pub const SymbolExpression = struct {
-    // TODO: Impose an ordering scheme at init such that what ever the input/operation by the user,
-    // the symbols are always in the same state for a given unit. This matters for type check:
-    // A * s should be equivalant to s * A and therefore compatible as a Unit type in Quantity.
     const Self = @This();
 
     /// Number of populated terms.
     len: usize = 0,
     /// The terms; only the first `len` entries are valid.
-    terms: [8]SymbolTerm = undefined,
+    terms: [8]SymbolTerm = [_]SymbolTerm{empty_term} ** 8,
+
+    const empty_term: SymbolTerm = .{ .symbol = "", .exponent = .{ .num = 0, .denum = 1 } };
+
+    /// Puts the expression in canonical form: zero-exponent terms removed, terms
+    /// sorted by symbol, unused slots reset. Two expressions denoting the same unit
+    /// are then identical, whatever the order of operations that built them.
+    // NOTE: Sort like astropy ?: positive exponent first, the symbol name.
+    pub fn normalizeInPlace(self: *Self) void {
+        var first_empty: usize = 0;
+        for (0..self.len) |idx| {
+            if (!self.terms[idx].exponent.isZero()) {
+                self.terms[first_empty] = self.terms[idx];
+                first_empty += 1;
+            }
+        }
+
+        for (first_empty..8) |k| self.terms[k] = empty_term;
+        self.len = first_empty;
+
+        // Insertion sort
+        var i: usize = 1;
+        while (i < self.len) : (i += 1) {
+            var j: usize = i;
+            const t = self.terms[i];
+            while (j > 0 and std.mem.order(u8, self.terms[j - 1].symbol, t.symbol) == .gt) : (j -= 1) {
+                self.terms[j] = self.terms[j - 1];
+            }
+            self.terms[j] = t;
+        }
+    }
 
     /// Builds an expression from a slice of terms (at most 8). Does not merge
     /// duplicate symbols; use `checkDuplicates` afterward if the input may repeat.
@@ -111,6 +128,7 @@ pub const SymbolExpression = struct {
             result.terms[i] = terms[i];
         }
         result.len = terms.len;
+        result.normalizeInPlace();
         return result;
     }
 
@@ -133,10 +151,10 @@ pub const SymbolExpression = struct {
             return Self{};
         }
         var terms: [8]SymbolTerm = undefined;
-        var split_it = std.mem.splitScalar(u8, string, ' ');
+        var tok_it = std.mem.tokenizeScalar(u8, string, ' ');
         var term_counter: usize = 0;
-        while (split_it.next()) |str| {
-            if (term_counter > 8) @panic("Reach maximum len for SymbolExpression");
+        while (tok_it.next()) |str| {
+            if (term_counter >= 8) @panic("Reach maximum len for SymbolExpression");
             var split_idx: usize = 0;
             inner: while (split_idx < str.len) {
                 switch (str[split_idx]) {
@@ -146,6 +164,7 @@ pub const SymbolExpression = struct {
                     },
                 }
             }
+            if (split_idx == 0) return error.InvalidSymbol;
             if (split_idx == str.len) {
                 terms[term_counter] = SymbolTerm.initSymbol(str[0..split_idx]);
             } else {
@@ -169,18 +188,10 @@ pub const SymbolExpression = struct {
     /// In-place variant of `checkDuplicates`: scans for repeated symbols, adds their
     /// exponents into the first occurrence, and removes the rest.
     pub fn checkDuplicatesInPlace(self: *Self) void {
-        var i: usize = 0;
-        while (i < self.len) {
-            var j: usize = i + 1;
-            while (j < self.len) {
-                if (std.mem.eql(u8, self.terms[i].symbol, self.terms[j].symbol)) {
-                    self.terms[i].exponent.addInPlace(self.terms[j].exponent) catch unreachable;
-                    self.removePosInPlace(j);
-                }
-                j += 1;
-            }
-            i += 1;
-        }
+        var result: Self = .{};
+        for (self.terms[0..self.len]) |t| result.appendRaw(t);
+        result.normalizeInPlace();
+        self.* = result;
     }
 
     /// Returns a copy with `symbol_term` merged in (multiplied into the expression).
@@ -195,90 +206,52 @@ pub const SymbolExpression = struct {
     /// term is added. Empty-symbol terms (from multiplying by `UNITLESS`) are ignored.
     /// Panics if the expression is already at capacity (8 terms).
     pub fn appendInPlace(self: *Self, symbol_term: SymbolTerm) void {
-        if (symbol_term.symbol.len == 0) {
-            return;
-        }
-        if (self.indexOfSymbol(symbol_term)) |idx| {
+        self.appendRaw(symbol_term);
+        self.normalizeInPlace();
+    }
+
+    // Merges `symbol_term` without normalizing; callers must normalize afterwards.
+    fn appendRaw(self: *Self, symbol_term: SymbolTerm) void {
+        if (symbol_term.symbol.len == 0) return;
+        if (self.indexOfSymbol(symbol_term.symbol)) |idx| {
             self.terms[idx].exponent.addInPlace(symbol_term.exponent) catch unreachable;
-            self.checkRemoveInPlace();
         } else {
-            if (self.len == 8) {
-                @panic("Reach maximum len for SymbolExpression");
-            } else {
-                self.terms[self.len] = symbol_term;
-                self.len += 1;
-            }
+            if (self.len == 8) @panic("Reach maximum len for SymbolExpression");
+            self.terms[self.len] = symbol_term;
+            self.len += 1;
         }
     }
 
-    /// Returns a copy with all zero-exponent terms removed.
-    pub fn checkRemove(self: Self) Self {
-        var result = self;
-        result.checkRemoveInPlace();
-        return result;
-    }
-
-    /// In-place variant of `checkRemove`: drops every term whose exponent is zero.
-    pub fn checkRemoveInPlace(self: *Self) void {
-        var idx: usize = 0;
-        while (idx < self.len) {
-            if (self.terms[idx].exponent.eqlScalar(0)) {
-                self.removePosInPlace(idx);
-            }
-            idx += 1;
-        }
-    }
-
-    /// Returns a copy with the term at `pos` removed.
-    pub fn removePos(self: Self, pos: usize) Self {
-        var result = self;
-        result.removePosInPlace(pos);
-        return result;
-    }
-
-    // In-place variant of `removePos`. Removes by swapping in the last term (order
-    /// is not preserved). Panics on an empty expression or out-of-range `pos`.
-    pub fn removePosInPlace(self: *Self, pos: usize) void {
-        if (self.len == 0) @panic("Trying to remove from uninitialize memory cause panic!");
-        if (pos >= self.len) @panic("Accessing undefined memory cause panic!");
-        self.terms[pos] = self.terms[self.len - 1];
-        self.len -= 1;
-    }
-
-    /// Returns the index of the term matching `symbol_term`'s symbol (ignoring its
+    /// Returns the index of the term whose symbol is `symbol_str` (ignoring its
     /// exponent), or null if not present.
-    pub fn indexOfSymbol(self: Self, symbol_term: SymbolTerm) ?usize {
+    pub fn indexOfSymbol(self: Self, symbol_str: []const u8) ?usize {
         for (0..self.len) |i| {
-            if (std.mem.eql(u8, self.terms[i].symbol, symbol_term.symbol)) {
+            if (std.mem.eql(u8, self.terms[i].symbol, symbol_str)) {
                 return i;
             }
         }
         return null;
     }
 
-    /// `std.fmt` formatting hook. Joins the terms with spaces, e.g. `m s-2 kg`.
+    /// `std.fmt` formatting hook. Joins the terms with spaces, e.g. `kg m s-2`.
     /// An empty expression prints nothing.
-    pub fn format(self: *const Self, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-        if (self.len == 0) {
-            try writer.print("", .{});
-            return;
-        }
+    pub fn format(self: Self, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (self.len == 0) return;
         for (0..self.len - 1) |i| {
             try writer.print("{f} ", .{self.terms[i]});
         }
         try writer.print("{f}", .{self.terms[self.len - 1]});
     }
 
-    /// Returns true if two expressions denote the same symbolic unit, regardless of
-    /// term order. Works by concatenating `self` with the inverse of `other`: if
-    /// everything cancels to an empty expression, they were equal.
+    /// Returns true if two symbol expressions denote the same symbolic unit. Works by
+    /// comparing slot-by-slot the canonical form of each expression.
     pub fn eql(self: Self, other: Self) bool {
-        if (self.len == 0 and other.len == 0) return true;
         if (self.len != other.len) return false;
-        const other_inv = other.inv();
-        const result = self.concatenate(other_inv);
-        if (result.len == 0) return true;
-        return false;
+        for (self.terms, other.terms) |ta, tb| {
+            if (!std.mem.eql(u8, ta.symbol, tb.symbol)) return false;
+            if (!ta.exponent.eql(tb.exponent)) return false;
+        }
+        return true;
     }
 
     /// Returns a copy with `other`'s terms merged in (symbolic multiplication).
@@ -292,8 +265,9 @@ pub const SymbolExpression = struct {
     /// exponents of matching symbols.
     pub fn concatenateInPlace(self: *Self, other: Self) void {
         for (0..other.len) |i| {
-            self.appendInPlace(other.terms[i]);
+            self.appendRaw(other.terms[i]);
         }
+        self.normalizeInPlace();
     }
 
     /// Returns the symbolic inverse (every exponent negated), e.g. `m s-1` -> `m-1 s`.
@@ -316,6 +290,7 @@ pub const SymbolExpression = struct {
         for (0..self.len) |i| {
             self.terms[i].exponent.mulInPlace(frac) catch unreachable;
         }
+        self.normalizeInPlace();
     }
 
     /// Returns a copy with every exponent multiplied by `frac`.
@@ -331,6 +306,7 @@ pub const SymbolExpression = struct {
         for (0..self.len) |i| {
             self.terms[i].exponent.divInPlace(frac) catch unreachable;
         }
+        self.normalizeInPlace();
     }
 
     /// Returns a copy with every exponent divided by `frac`.
@@ -419,6 +395,20 @@ test "SymbolTerm format" {
     try testing.expectEqualSlices(u8, "s-1/2", print_res_2);
 }
 
+test "SymbolExpression normalizeInPlace" {
+    const empty_term: SymbolTerm = .{ .symbol = "", .exponent = .{ .num = 0, .denum = 1 } };
+    const arr: [3]SymbolTerm = .{
+        SymbolTerm.initSymbolInt("s", 0),
+        SymbolTerm.initSymbolInt("s", -2),
+        SymbolTerm.initSymbol("kg"),
+    };
+    var symb_expr: SymbolExpression = .{ .len = 3, .terms = arr ++ [_]SymbolTerm{empty_term} ** 5 };
+    symb_expr.normalizeInPlace();
+    try testing.expectEqual(2, symb_expr.len);
+    try testing.expectEqualSlices(u8, "kg", symb_expr.terms[0].symbol);
+    try testing.expectEqualSlices(u8, "s", symb_expr.terms[1].symbol);
+}
+
 test "SymbolExpression initFromString" {
     const symb_expr = try SymbolExpression.initFromString("m s-1");
     try testing.expectEqual(2, symb_expr.len);
@@ -431,27 +421,8 @@ test "SymbolExpression indexOfSymbol" {
     const symb_expr: SymbolExpression = try .initFromString("m s-1");
     const symb_meter: SymbolTerm = .initSymbol("m");
     const symb_Hz: SymbolTerm = .initSymbol("Hz");
-    try testing.expectEqual(0, symb_expr.indexOfSymbol(symb_meter));
-    try testing.expectEqual(null, symb_expr.indexOfSymbol(symb_Hz));
-}
-
-test "SymbolExpression removeInPlace" {
-    var symb_expr: SymbolExpression = try .initFromString("m s-1");
-    symb_expr.removePosInPlace(1);
-    try testing.expectEqual(1, symb_expr.len);
-    try testing.expectEqualSlices(u8, "m", symb_expr.terms[0].symbol);
-    try testing.expect(symb_expr.terms[0].exponent.eqlScalar(1));
-
-    symb_expr.removePosInPlace(0);
-    try testing.expectEqual(0, symb_expr.len);
-}
-
-test "SymbolExpression checkRemoveInPlace" {
-    var symb_expr: SymbolExpression = try .initFromString("m s0");
-    try testing.expectEqual(2, symb_expr.len);
-    symb_expr.checkRemoveInPlace();
-    try testing.expectEqual(1, symb_expr.len);
-    try testing.expectEqualSlices(u8, "m", symb_expr.terms[0].symbol);
+    try testing.expectEqual(0, symb_expr.indexOfSymbol(symb_meter.symbol));
+    try testing.expectEqual(null, symb_expr.indexOfSymbol(symb_Hz.symbol));
 }
 
 test "SymbolExpression appendInPlace" {
@@ -508,7 +479,7 @@ test "SymbolExpression format" {
 
     var buf: [16]u8 = undefined;
     const print_res_1 = try std.fmt.bufPrint(&buf, "{f}", .{symb_exp_1});
-    try testing.expectEqualSlices(u8, "m s-2 kg", print_res_1);
+    try testing.expectEqualSlices(u8, "kg m s-2", print_res_1);
 
     const symb_exp_2: SymbolExpression = .{};
     const print_res_2 = try std.fmt.bufPrint(&buf, "{f}", .{symb_exp_2});
