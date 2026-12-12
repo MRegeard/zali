@@ -363,7 +363,6 @@ pub const molar_mass_amu_equivalency = struct {
         }
     }
 
-
     fn fromAmuInto(comptime T: type, input_quantity: Quantity(T, amu), comptime U_out: Unit, out: *Quantity(T, U_out)) void {
         if (comptime U_out.dim.eql(amu_dim)) {
             input_quantity.toInto(U_out, out);
@@ -1581,7 +1580,7 @@ pub const pixel_scale_equivalency = struct {
 
     fn getPixelPower(comptime unit: Unit) isize {
         const symbol = unit.symbol;
-        if (comptime symbol.indexOfSymbol(misc.pix.symbol.terms[0])) |idx| {
+        if (comptime symbol.indexOfSymbol(misc.pix.symbol.terms[0].symbol)) |idx| {
             const pixel_power_frac = symbol.terms[idx].exponent;
             if (comptime pixel_power_frac.eqlScalar(-1)) return -1;
             if (comptime pixel_power_frac.eqlScalar(1)) return 1;
@@ -2400,7 +2399,6 @@ test "doppler optical equivalency" {
     const v_1000_f = doppler_optical_equivalency.convert(f64, v_unit, v_1000, us.MHz, .{f0});
     try testing.expectApproxEqAbs(1415.6835397776715, v_1000_f.value, 1e-8);
     try testing.expectEqual(us.MHz, v_1000_f.getUnit());
-
 }
 
 test "doppler optical equivalency Into" {
