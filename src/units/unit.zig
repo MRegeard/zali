@@ -73,17 +73,22 @@ pub const Unit = struct {
         return self.dim.eql(other.dim) and self.scale == other.scale and self.offset == other.offset;
     }
 
+    /// Assert unit is not affine. Otherwise, emit a `compileError` at compile time
+    /// or a panic at runtime.
+    fn assertNotAffine(self: Self, comptime op: []const u8) void {
+        if (self.isAffine()) {
+            utils.compileErrorOrPanic("Cannot " ++ op ++ " affine units (non-zero offset).");
+            unreachable;
+        }
+    }
+
     /// Multiplies two units: adds their dimensions, multiplies their scales, and
     /// concatenates their symbols. Returns `FractionError` if the dimension addition
     /// overflows. Affine units (non-null offset) cannot be multiplied.
     pub fn tryMul(self: Self, other: Self) FractionError!Self {
-        if (self.offset != null or other.offset != null) {
-            if (@inComptime()) {
-                @compileError("Cannot multiply affine units (non-zero offset).");
-            } else {
-                @panic("Cannot multiply affine units (non-zero offset).");
-            }
-        }
+        @setEvalBranchQuota(10_000);
+        self.assertNotAffine("multiply");
+        other.assertNotAffine("multiply");
         return .{
             .dim = try self.dim.add(other.dim),
             .scale = self.scale * other.scale,
@@ -102,13 +107,9 @@ pub const Unit = struct {
     /// concatenates `self`'s symbol with the inverse of `other`'s. Returns
     /// `FractionError` on dimension overflow. Affine units cannot be divided.
     pub fn tryDiv(self: Self, other: Self) FractionError!Self {
-        if (self.offset != null or other.offset != null) {
-            if (@inComptime()) {
-                @compileError("Cannot divide affine units (non-zero offset).");
-            } else {
-                @panic("Cannot divide affine units (non-zero offset).");
-            }
-        }
+        @setEvalBranchQuota(10_000);
+        self.assertNotAffine("divide");
+        other.assertNotAffine("divide");
         return .{
             .dim = try self.dim.sub(other.dim),
             .scale = self.scale / other.scale,
@@ -126,13 +127,8 @@ pub const Unit = struct {
     /// `value`, raises the scale to that power, and scales the symbol exponents.
     /// Returns `FractionError` on dimension overflow. Affine units cannot be powered.
     pub fn tryPow(self: Self, value: ExponentInt) FractionError!Self {
-        if (self.offset != null) {
-            if (@inComptime()) {
-                @compileError("Cannot power affine units (non-zero offset).");
-            } else {
-                @panic("Cannot power affine units (non-zero offset).");
-            }
-        }
+        @setEvalBranchQuota(10_000);
+        self.assertNotAffine("power");
         const value_f: f64 = @floatFromInt(value);
         return .{
             .dim = try self.dim.mulScalar(value),
@@ -148,17 +144,11 @@ pub const Unit = struct {
     }
 
     /// Square root of a unit: halves each dimension exponent, takes the square root
-    /// of the scale, and halves the symbol exponents. Returns `FractionError` if a
-    /// dimension exponent isn't evenly halvable in the fraction representation.
-    /// Affine units cannot be rooted.
+    /// of the scale, and halves the symbol exponents. Returns `FractionError` on
+    /// fraction failure. Affine units cannot be rooted.
     pub fn trySqrt(self: Self) FractionError!Self {
-        if (self.offset != null) {
-            if (@inComptime()) {
-                @compileError("Cannot square root affine units (non-zero offset).");
-            } else {
-                @panic("Cannot square root affine units (non-zero offset).");
-            }
-        }
+        @setEvalBranchQuota(10_000);
+        self.assertNotAffine("sqrt");
         return .{
             .dim = try self.dim.divScalar(2),
             .scale = math.sqrt(self.scale),
@@ -176,13 +166,8 @@ pub const Unit = struct {
     /// root of the scale, and divides the symbol exponents by three. Returns
     /// `FractionError` on fraction failure. Affine units cannot be rooted.
     pub fn tryCbrt(self: Self) FractionError!Self {
-        if (self.offset != null) {
-            if (@inComptime()) {
-                @compileError("Cannot cube root affine units (non-zero offset).");
-            } else {
-                @panic("Cannot cube root affine units (non-zero offset).");
-            }
-        }
+        @setEvalBranchQuota(10_000);
+        self.assertNotAffine("cbrt");
         return .{
             .dim = try self.dim.divScalar(3),
             .scale = math.cbrt(self.scale),
@@ -196,19 +181,12 @@ pub const Unit = struct {
         return self.tryCbrt() catch unreachable;
     }
 
-    /// Raises a unit to a rational power `num/denum`: multiplies each dimension
-    /// exponent by the fraction, raises the scale to the fractional power, and scales
-    /// the symbol exponents. Returns `FractionError` on invalid fraction or overflow.
-    /// Affine units cannot be powered.
-    pub fn tryPowByFraction(self: Self, num: ExponentInt, denum: ExponentInt) FractionError!Self {
-        if (self.offset != null) {
-            if (@inComptime()) {
-                @compileError("Cannot power affine units (non-zero offset).");
-            } else {
-                @panic("Cannot power affine units (non-zero offset).");
-            }
-        }
-        const frac = try Exponent.init(num, denum);
+    /// Raises a unit to a `Fraction`: multiplies each dimension exponent by the fraction,
+    /// raises the scale to the fractional power, and scales the symbol exponents.
+    /// Returns `FractionError` on dimension overflow. Affine units cannot be powered.
+    pub fn tryPowByFraction(self: Self, frac: Exponent) FractionError!Self {
+        @setEvalBranchQuota(10_000);
+        self.assertNotAffine("power");
         return .{
             .dim = try self.dim.mulFraction(frac),
             .scale = math.pow(f64, self.scale, frac.toFloat(f64)),
@@ -218,43 +196,24 @@ pub const Unit = struct {
     }
 
     /// Infallible `tryPowByFraction`: treats fraction failure as `unreachable`.
-    pub fn powByFraction(self: Self, num: ExponentInt, denum: ExponentInt) Self {
-        return self.tryPowByFraction(num, denum) catch unreachable;
+    pub fn powByFraction(self: Self, frac: Exponent) Self {
+        return self.tryPowByFraction(frac) catch unreachable;
     }
 
-    /// Like `tryPowByFraction` but takes an already-constructed `Fraction` directly,
-    /// avoiding re-validating the numerator/denominator. Returns `FractionError` on
-    /// dimension overflow. Affine units cannot be powered.
-    pub fn tryPowByZaliFraction(self: Self, frac: Exponent) FractionError!Self {
-        if (self.offset != null) {
-            if (@inComptime()) {
-                @compileError("Cannot power affine units (non-zero offset).");
-            } else {
-                @panic("Cannot power affine units (non-zero offset).");
-            }
-        }
-        return .{
-            .dim = try self.dim.mulFraction(frac),
-            .scale = math.pow(f64, self.scale, frac.toFloat(f64)),
-            .offset = null,
-            .symbol = self.symbol.mulFrac(frac),
-        };
+    /// `std.fmt` formatting hook. Prints the unit symbols.
+    /// For debug dump, consider `debugFormat`.
+    pub fn format(self: Self, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writer.print("{f}", .{self.symbol});
     }
 
-    /// Infallible `tryPowByZaliFraction`: treats fraction failure as `unreachable`.
-    pub fn powByZaliFraction(self: Self, frac: Exponent) Self {
-        return self.tryPowByZaliFraction(frac) catch unreachable;
-    }
-
-    /// `std.fmt` formatting hook. Prints a multi-line description of the unit: each
+    /// Debug dump writer interface. Prints a multi-line description of the unit: each
     /// non-zero dimension exponent (as integer or fraction), then the scale, offset,
     /// and symbol.
-    pub fn format(self: Self, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    pub fn debugFormat(self: Self, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         try writer.writeAll("Unit:\n    dim:");
         inline for (@typeInfo(Dim).@"struct".fields) |field| {
             const name = field.name;
             var field_value = @field(self.dim, name);
-            field_value.reduceInPlace();
             if (!field_value.eqlScalar(0)) {
                 if (field_value.isInt()) {
                     try writer.print(" {s} = {d},", .{ name, field_value.num });
@@ -266,27 +225,57 @@ pub const Unit = struct {
         try writer.print("\n    scale: {d}\n    offset: {?d}\n    symbols: {f}", .{ self.scale, self.offset, self.symbol });
     }
 
+    /// Wrapper whose `{f}` prints the `debugFormat` debug dump.
+    pub fn debug(self: Self) std.fmt.Alt(Self, debugFormat) {
+        return .{ .data = self };
+    }
+
     /// Decomposes the unit into the base units of `system` (e.g. N -> kg m s-2).
-    /// The returned unit has a scale of 1. The original scale is applied to the
-    /// value instead when decomposing a quantity, so 20 cm becomes 0.2 m.
+    /// The returned unit has the same dimension as `self`, a symbol made of the
+    /// system's base symbols, and a scale equal to the product of those base units'
+    /// scales raised to their exponent (e.g. 1 for SI, 1e-7 for erg -> g cm2 s-2 in CGS).
+    /// It never carries an offset, so decomposing an affine unit gives the plain base unit.
+    /// Converting a value into it goes through `Quantity.to`, which applies scale and offset.
+    /// Compile error at comptime (panic at runtime) if `system` has no base unit for one
+    /// of the unit's dimensions.
     pub fn decompose(self: Self, system: System) Self {
+        @setEvalBranchQuota(10_000);
         var new_unit: Self = UNITLESS;
+        var terms: [8]SymbolTerm = undefined;
+        var n_terms: usize = 0;
         const system_unit = system.get_base_unit();
         inline for (@typeInfo(Dim).@"struct".fields) |field| {
             const name = field.name;
-            const assoc_unit = system_unit.get(name) orelse {
-                utils.compErrOrPanic("Cannot decompose unit into the requested system");
-                unreachable;
-            };
-            const dim_field_value = @field(self.dim, name);
-            if (!dim_field_value.eqlScalar(0)) {
-                @field(new_unit.dim, name) = dim_field_value;
-                if (assoc_unit.symbol.len != 1) utils.compErrOrPanic("Is this even possible ?");
-                const new_unit_symbol: SymbolTerm = .init(assoc_unit.symbol.terms[0].symbol, dim_field_value);
-                new_unit.symbol.appendInPlace(new_unit_symbol);
+            const exp = @field(self.dim, name);
+            if (!exp.isZero()) {
+                const base = system_unit.get(name) orelse {
+                    utils.compileErrorOrPanic("Cannot decompose unit into the requested system.");
+                    unreachable;
+                };
+                if (base.symbol.len != 1) utils.compileErrorOrPanic("System base units must have a single-term symbol.");
+                @field(new_unit.dim, name) = exp;
+                new_unit.scale *= math.pow(f64, base.scale, exp.toFloat(f64));
+                terms[n_terms] = .init(base.symbol.terms[0].symbol, exp);
+                n_terms += 1;
             }
         }
+        new_unit.symbol = .init(terms[0..n_terms]);
         return new_unit;
+    }
+
+    /// Returns whether the units are dimension compatible.
+    pub fn isCompatible(self: Self, other: Self) bool {
+        return self.dim.eql(other.dim);
+    }
+
+    /// Returns whether the unit is dimensionless.
+    pub fn isDimensionless(self: Self) bool {
+        return self.dim.isDimensionless();
+    }
+
+    /// Returns whether the unit is affine (non-zero offset).
+    pub fn isAffine(self: Self) bool {
+        return self.offset != null;
     }
 };
 
@@ -326,8 +315,8 @@ test "test divid units" {
     try testing.expectEqual(100, meter_centimeter.scale);
     try testing.expectEqual(null, meter_centimeter.offset);
     try testing.expectEqual(2, meter_centimeter.symbol.len);
-    try testing.expect(meter_centimeter.symbol.terms[1].exponent.eqlScalar(-1));
-    try testing.expectEqualSlices(u8, "m", meter_centimeter.symbol.terms[0].symbol);
+    try testing.expect(meter_centimeter.symbol.terms[0].exponent.eqlScalar(-1));
+    try testing.expectEqualSlices(u8, "cm", meter_centimeter.symbol.terms[0].symbol);
     try testing.expectEqual(try dim_mod.length.sub(dim_mod.length), meter_centimeter.dim);
 }
 
@@ -367,22 +356,10 @@ test "cbrt" {
 }
 
 test "powByFraction" {
-    const m4: Unit = .init(try dim_mod.length.mulScalar(4), 1, try SymbolExpression.initFromString("m4"));
-    const m: Unit = .init(dim_mod.length, 1, try SymbolExpression.initFromString("m"));
-    const m4PowByFrac = try m4.tryPowByFraction(1, 4);
-    try testing.expect(math.approxEqAbs(f64, m.scale, m4PowByFrac.scale, 1e-15));
-    try testing.expectEqual(null, m4PowByFrac.offset);
-    try testing.expectEqual(m.dim, m4PowByFrac.dim);
-    try testing.expectEqual(1, m4PowByFrac.symbol.len);
-    try testing.expect(m4PowByFrac.symbol.terms[0].exponent.eqlScalar(1));
-    try testing.expectEqualSlices(u8, "m", m4PowByFrac.symbol.terms[0].symbol);
-}
-
-test "powByZaliFraction" {
     const frac = try Exponent.init(1, 4);
     const m4: Unit = .init(try dim_mod.length.mulScalar(4), 1, try SymbolExpression.initFromString("m4"));
     const m: Unit = .init(dim_mod.length, 1, try SymbolExpression.initFromString("m"));
-    const m4PowByFrac = try m4.tryPowByZaliFraction(frac);
+    const m4PowByFrac = try m4.tryPowByFraction(frac);
     try testing.expect(math.approxEqAbs(f64, m.scale, m4PowByFrac.scale, 1e-15));
     try testing.expectEqual(null, m4PowByFrac.offset);
     try testing.expectEqual(m.dim, m4PowByFrac.dim);
@@ -393,6 +370,17 @@ test "powByZaliFraction" {
 
 test "format" {
     const allocator = std.testing.allocator;
+    const m: Unit = .init(dim_mod.length, 1, try .initFromString("m"));
+    const s: Unit = .init(dim_mod.time, 1, try .initFromString("s"));
+    const speed: Unit = m.div(s);
+    const expected: []const u8 = "m s-1";
+    const print = try std.fmt.allocPrint(allocator, "{f}", .{speed});
+    defer allocator.free(print);
+    try testing.expectEqualStrings(expected, print);
+}
+
+test "debug" {
+    const allocator = std.testing.allocator;
     const m4: Unit = .init(try dim_mod.length.mulScalar(4), 1, try SymbolExpression.initFromString("m4"));
     const expected: []const u8 =
         \\Unit:
@@ -401,7 +389,7 @@ test "format" {
         \\    offset: null
         \\    symbols: m4
     ;
-    const print = try std.fmt.allocPrint(allocator, "{f}", .{m4});
+    const print = try std.fmt.allocPrint(allocator, "{f}", .{m4.debug()});
     defer allocator.free(print);
     try testing.expectEqualStrings(expected, print);
 }

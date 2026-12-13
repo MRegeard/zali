@@ -29,7 +29,7 @@ pub fn defUnitFromConst(
     return defUnitFromUnit(unit, constant.quantity.value, symbol);
 }
 
-pub fn compErrOrPanic(comptime msg: []const u8) void {
+pub fn compileErrorOrPanic(comptime msg: []const u8) void {
     if (@inComptime()) {
         @compileError(msg);
     } else {
