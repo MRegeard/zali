@@ -1,8 +1,9 @@
 const std = @import("std");
-const bultin = @import("builtin");
+const builtin = @import("builtin");
 const math = std.math;
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
+const assert = std.debug.assert;
 const unitMod = @import("unit.zig");
 const Unit = unitMod.Unit;
 const System = @import("system.zig").System;
@@ -13,6 +14,7 @@ const equivalency_mod = @import("equivalency.zig");
 const Equivalency = equivalency_mod.Equivalency;
 const utils = @import("utils.zig");
 const us = @import("units_storage.zig");
+const ExponentInt = @import("dim.zig").ExponentInt;
 
 /// A physical quantity: a value paired with a unit that is known at compile time.
 ///
@@ -227,33 +229,21 @@ pub fn Quantity(comptime T: type, comptime U: Unit) type {
             self.addInto(quantity_val, out);
         }
 
-        /// Adds a scalar quantity of the same units, returning a new quantity.
+        /// Adds a scalar quantity of the same unit, returning a new quantity.
         /// Cast the scalar value into the quantity value type.
         pub fn addScalar(self: Self, other: anytype) Self {
             comptime {
                 const OtherType = @TypeOf(other);
                 utils.assertIsScalarQuantity(OtherType);
+                if (!OtherType.unit.eqlExact(Self.unit)) {
+                    @compileError("`addScalar` requires `other` to have the same `unit` as `self`.");
+                }
             }
-            const other_value_float: getInnerTypeScalarType(T) = @floatCast(other.value);
-            switch (inner_type) {
-                .scalar => {
-                    return .init(self.value + other_value_float);
-                },
-                .vector => {
-                    const other_value_vec: T = @splat(other_value_float);
-                    return .init(self.value + other_value_vec);
-                },
-                .array => {
-                    var new_array: T = undefined;
-                    for (&new_array, self.value) |*n, s| {
-                        n.* = s + other_value_float;
-                    }
-                    return Quantity(T, U).init(new_array);
-                },
-                .slice => {
-                    @compileError("Cannot add Slice, use subInPlace or subInto instead.");
-                },
+            if (inner_type == .slice) {
+                @compileError("Cannot add Slice, use addScalarInPlace or addScalarInto instead.");
             }
+            const q: Self = .initScalarValue(@floatCast(other.value));
+            return self.add(q);
         }
 
         /// In-place variant of `addScalar`.
@@ -261,27 +251,19 @@ pub fn Quantity(comptime T: type, comptime U: Unit) type {
             comptime {
                 const OtherType = @TypeOf(other);
                 utils.assertIsScalarQuantity(OtherType);
+                if (!OtherType.unit.eqlExact(Self.unit)) {
+                    @compileError("`addScalarInPlace` requires `other` to have the same `unit` as `self`.");
+                }
             }
             const other_value_float: getInnerTypeScalarType(T) = @floatCast(other.value);
-            switch (inner_type) {
-                .scalar => {
-                    self.value += other_value_float;
-                },
-                .vector => {
-                    const other_value_vec: T = @splat(other_value_float);
-                    self.value += other_value_vec;
-                },
-                .array => {
-                    for (&self.value) |*s| {
-                        s.* += other_value_float;
-                    }
-                },
-                .slice => {
-                    for (self.value) |*s| {
-                        s.* += other_value_float;
-                    }
-                },
+            if (inner_type == .slice) {
+                for (self.value) |*s| {
+                    s.* += other_value_float;
+                }
+                return;
             }
+            const q: Self = .initScalarValue(other_value_float);
+            self.addInPlace(q);
         }
 
         /// Buffer-output variant of `addScalar`.
@@ -290,6 +272,9 @@ pub fn Quantity(comptime T: type, comptime U: Unit) type {
             comptime {
                 const OtherType = @TypeOf(other);
                 utils.assertIsScalarQuantity(OtherType);
+                if (!OtherType.unit.eqlExact(Self.unit)) {
+                    @compileError("`addScalarInto` requires `other` to have the same `unit` as `self`.");
+                }
             }
             const other_value_float: getInnerTypeScalarType(T) = @floatCast(other.value);
             switch (inner_type) {
@@ -305,19 +290,19 @@ pub fn Quantity(comptime T: type, comptime U: Unit) type {
         /// Adds a scalar value (raw float value), returning a new quantity. Unit is
         /// left unchanged.
         pub fn addScalarValue(self: Self, val: getInnerTypeScalarType(T)) Self {
-            const q: Quantity(getInnerTypeScalarType(T), unitMod.UNITLESS) = .init(val);
+            const q: Quantity(getInnerTypeScalarType(T), Self.unit) = .init(val);
             return self.addScalar(q);
         }
 
         /// In-place variant of `addScalarValue`.
         pub fn addScalarValueInPlace(self: *Self, val: getInnerTypeScalarType(T)) void {
-            const q: Quantity(getInnerTypeScalarType(T), unitMod.UNITLESS) = .init(val);
+            const q: Quantity(getInnerTypeScalarType(T), Self.unit) = .init(val);
             self.addScalarInPlace(q);
         }
 
         /// Buffer-output variant of `addScalarValue`.
         pub fn addScalarValueInto(self: Self, val: getInnerTypeScalarType(T), out: *Self) void {
-            const q: Quantity(getInnerTypeScalarType(T), unitMod.UNITLESS) = .init(val);
+            const q: Quantity(getInnerTypeScalarType(T), Self.unit) = .init(val);
             self.addScalarInto(q, out);
         }
 
@@ -398,27 +383,15 @@ pub fn Quantity(comptime T: type, comptime U: Unit) type {
             comptime {
                 const OtherType = @TypeOf(other);
                 utils.assertIsScalarQuantity(OtherType);
+                if (!OtherType.unit.eqlExact(Self.unit)) {
+                    @compileError("`subScalar` requires `other` to have the same `unit` as `self`.");
+                }
             }
-            const other_value_float: getInnerTypeScalarType(T) = @floatCast(other.value);
-            switch (inner_type) {
-                .scalar => {
-                    return .init(self.value - other_value_float);
-                },
-                .vector => {
-                    const other_value_vec: T = @splat(other_value_float);
-                    return .init(self.value - other_value_vec);
-                },
-                .array => {
-                    var new_array: T = undefined;
-                    for (&new_array, self.value) |*n, s| {
-                        n.* = s - other_value_float;
-                    }
-                    return Quantity(T, U).init(new_array);
-                },
-                .slice => {
-                    @compileError("Cannot add Slice, use subInPlace or subInto instead.");
-                },
+            if (inner_type == .slice) {
+                @compileError("Cannot add Slice, use subInPlace or subInto instead.");
             }
+            const q: Self = .initScalarValue(@floatCast(other.value));
+            return self.sub(q);
         }
 
         /// In-place variant of `subScalar`.
@@ -426,25 +399,19 @@ pub fn Quantity(comptime T: type, comptime U: Unit) type {
             comptime {
                 const OtherType = @TypeOf(other);
                 utils.assertIsScalarQuantity(OtherType);
+                if (!OtherType.unit.eqlExact(Self.unit)) {
+                    @compileError("`subScalarInPlace` requires `other` to have the same `unit` as `self`.");
+                }
             }
             const other_value_float: getInnerTypeScalarType(T) = @floatCast(other.value);
-            switch (inner_type) {
-                .scalar => self.value -= other_value_float,
-                .vector => {
-                    const other_value_vec: T = @splat(other_value_float);
-                    self.value -= other_value_vec;
-                },
-                .array => {
-                    for (&self.value) |*s| {
-                        s.* -= other_value_float;
-                    }
-                },
-                .slice => {
-                    for (self.value) |*s| {
-                        s.* -= other_value_float;
-                    }
-                },
+            if (inner_type == .slice) {
+                for (self.value) |*s| {
+                    s.* -= other_value_float;
+                }
+                return;
             }
+            const q: Self = .initScalarValue(other_value_float);
+            self.subInPlace(q);
         }
 
         /// Buffer-output variant of `subScalar`.
@@ -453,6 +420,9 @@ pub fn Quantity(comptime T: type, comptime U: Unit) type {
             comptime {
                 const OtherType = @TypeOf(other);
                 utils.assertIsScalarQuantity(OtherType);
+                if (!OtherType.unit.eqlExact(Self.unit)) {
+                    @compileError("`subScalarInto` requires `other` to have the same `unit` as `self`.");
+                }
             }
             const other_value_float: getInnerTypeScalarType(T) = @floatCast(other.value);
             switch (inner_type) {
@@ -468,19 +438,19 @@ pub fn Quantity(comptime T: type, comptime U: Unit) type {
         /// Subtracts a scalar value (raw float value), returning a new quantity. Unit is
         /// left unchanged.
         pub fn subScalarValue(self: Self, val: getInnerTypeScalarType(T)) Self {
-            const q: Quantity(getInnerTypeScalarType(T), unitMod.UNITLESS) = .init(val);
+            const q: Quantity(getInnerTypeScalarType(T), Self.unit) = .init(val);
             return self.subScalar(q);
         }
 
         /// In-place variant of `subScalarValue`.
         pub fn subScalarValueInPlace(self: *Self, val: getInnerTypeScalarType(T)) void {
-            const q: Quantity(getInnerTypeScalarType(T), unitMod.UNITLESS) = .init(val);
+            const q: Quantity(getInnerTypeScalarType(T), Self.unit) = .init(val);
             self.subScalarInPlace(q);
         }
 
         /// Buffer-output variant of `subScalarValue`.
         pub fn subScalarValueInto(self: Self, val: getInnerTypeScalarType(T), out: *Self) void {
-            const q: Quantity(getInnerTypeScalarType(T), unitMod.UNITLESS) = .init(val);
+            const q: Quantity(getInnerTypeScalarType(T), Self.unit) = .init(val);
             self.subScalarInto(q, out);
         }
 
@@ -701,7 +671,12 @@ pub fn Quantity(comptime T: type, comptime U: Unit) type {
         pub fn divValueInPlace(self: *Self, val: T) void {
             switch (inner_type) {
                 .scalar, .vector => self.value /= val,
-                .array, .slice => {
+                .array => {
+                    for (&self.value, val) |*s, v| {
+                        s.* /= v;
+                    }
+                },
+                .slice => {
                     for (self.value, val) |*s, v| {
                         s.* /= v;
                     }
@@ -737,7 +712,7 @@ pub fn Quantity(comptime T: type, comptime U: Unit) type {
                     }
                     return .init(new_array);
                 },
-                .slice => @compileError("Cannot multiply Slice with scalar quantity, use mulScalarInto instead."),
+                .slice => @compileError("Cannot divide Slice with scalar quantity, use divScalarInto instead."),
             }
         }
 
@@ -798,18 +773,14 @@ pub fn Quantity(comptime T: type, comptime U: Unit) type {
         /// Raises the quantity to a comptime integer power, scaling the unit by the
         /// same exponent (e.g. `m` raised to 2 becomes `m^2`). Negative powers invert.
         /// Slices use `powInto`.
-        pub fn pow(self: Self, comptime value: isize) Quantity(T, U.pow(value)) {
+        pub fn pow(self: Self, comptime value: ExponentInt) Quantity(T, U.pow(value)) {
             switch (inner_type) {
                 .scalar => return .init(math.pow(T, self.value, value)),
                 .vector => {
-                    var new_vec: T = self.value;
-                    for (0..@abs(value) - 1) |_| {
-                        new_vec = new_vec * new_vec;
-                    }
-                    if (value < 0) {
-                        const ones: T = @splat(1);
-                        new_vec = ones / new_vec;
-                    }
+                    const ones: T = @splat(1);
+                    var new_vec: T = ones;
+                    for (0..@abs(value)) |_| new_vec *= self.value;
+                    if (value < 0) new_vec = ones / new_vec;
                     return .init(new_vec);
                 },
                 .array => {
@@ -827,7 +798,7 @@ pub fn Quantity(comptime T: type, comptime U: Unit) type {
 
         /// Buffer-output variant of `pow`, writing into `out` whose unit is `U^value`.
         /// Required form for slices.
-        pub fn powInto(self: Self, comptime value: isize, out: *Quantity(T, U.pow(value))) void {
+        pub fn powInto(self: Self, comptime value: ExponentInt, out: *Quantity(T, U.pow(value))) void {
             switch (inner_type) {
                 .slice => {
                     const scalar_type: type = @typeInfo(T).pointer.child;
@@ -840,18 +811,18 @@ pub fn Quantity(comptime T: type, comptime U: Unit) type {
                 },
             }
         }
-        // Panics if `value` is non-positive; sqrt is only defined for positive reals here.
+        // Panics if `value` is negative; sqrt is only defined for positive reals here.
         fn checkSqrtPanic(value: anytype) bool {
-            if (value <= 0) sqrtPanic();
+            if (value < 0) sqrtPanic();
             return true;
         }
 
         fn sqrtPanic() void {
-            @panic("Square root of zero encounter");
+            @panic("Square root of a negative value encounter");
         }
 
         /// Takes the square root, halving the unit's exponents (e.g. `m^2` becomes `m`).
-        /// Panics if any element is non-positive. Slices use `sqrtInto`.
+        /// Panics if any element is negative. Slices use `sqrtInto`.
         pub fn sqrt(self: Self) Quantity(T, U.sqrt()) {
             switch (inner_type) {
                 .scalar => {
@@ -859,7 +830,7 @@ pub fn Quantity(comptime T: type, comptime U: Unit) type {
                 },
                 .vector => {
                     const zeroes: T = @splat(0);
-                    const cmp = self.value <= zeroes;
+                    const cmp = self.value < zeroes;
                     if (@reduce(.Or, cmp)) sqrtPanic();
                     return .init(@sqrt(self.value));
                 },
@@ -888,28 +859,14 @@ pub fn Quantity(comptime T: type, comptime U: Unit) type {
             }
         }
 
-        // Panics if `value` is non-positive; this implementation restricts cbrt to
-        // positive reals.
-        fn checkCbrtPanic(value: anytype) bool {
-            if (value <= 0) cbrtPanic();
-            return true;
-        }
-
-        fn cbrtPanic() void {
-            @panic("Cube root of zero encounter");
-        }
-
         /// Takes the cube root, dividing the unit's exponents by three (e.g. `m^3`
-        /// becomes `m`). Panics if any element is non-positive. Slices use `cbrtInto`.
+        /// becomes `m`). Slices use `cbrtInto`.
         pub fn cbrt(self: Self) Quantity(T, U.cbrt()) {
             switch (inner_type) {
                 .scalar => {
-                    if (checkCbrtPanic(self.value)) return .init(math.cbrt(self.value));
+                    return .init(math.cbrt(self.value));
                 },
                 .vector => {
-                    const zeroes: T = @splat(0);
-                    const cmp = self.value <= zeroes;
-                    if (@reduce(.Or, cmp)) cbrtPanic();
                     const vector_type = @typeInfo(T).vector;
                     var new_vec: [vector_type.len]vector_type.child = undefined;
                     const val: [vector_type.len]vector_type.child = self.value;
@@ -921,9 +878,7 @@ pub fn Quantity(comptime T: type, comptime U: Unit) type {
                 .array => {
                     var new_arr: T = undefined;
                     for (self.value, &new_arr) |s, *n| {
-                        if (checkCbrtPanic(s)) {
-                            n.* = math.cbrt(s);
-                        }
+                        n.* = math.cbrt(s);
                     }
                     return .init(new_arr);
                 },
@@ -938,7 +893,7 @@ pub fn Quantity(comptime T: type, comptime U: Unit) type {
             switch (inner_type) {
                 .slice => {
                     for (self.value, out.value) |s, *buf| {
-                        if (checkCbrtPanic(s)) buf.* = math.cbrt(s);
+                        buf.* = math.cbrt(s);
                     }
                 },
                 else => out.value = self.cbrt().value,
@@ -1006,13 +961,14 @@ pub fn Quantity(comptime T: type, comptime U: Unit) type {
             }
         }
 
-        /// Reduces a multi-element quantity to a single scalar quantity of the same
-        /// unit, using the given operation. Supports `Add`, `Mul`, `Min`, `Max`.
-        /// A scalar quantity reduces to itself.
-        pub fn reduce(self: Self, comptime op: std.builtin.ReduceOp) Quantity(getInnerTypeScalarType(T), U) {
+        /// Reduces all elements to a single raw scalar value (no unit), whatever the
+        /// storage type. Supports `Add`, `Mul`, `Min`, `Max`.
+        /// Useful when only the number matters, e.g. the product of a slice, where
+        /// `reduce(.Mul)` cannot give a physically correct unit.
+        pub fn reduceValue(self: Self, comptime op: std.builtin.ReduceOp) getInnerTypeScalarType(T) {
             switch (inner_type) {
-                .scalar => return self,
-                .vector => return .init(@reduce(op, self.value)),
+                .scalar => return self.value,
+                .vector => return @reduce(op, self.value),
                 else => {
                     const scalar_type: type = getInnerTypeScalarType(T);
                     switch (op) {
@@ -1021,35 +977,67 @@ pub fn Quantity(comptime T: type, comptime U: Unit) type {
                             for (self.value) |s| {
                                 sum += s;
                             }
-                            return .init(sum);
+                            return sum;
                         },
                         .Mul => {
                             var res: scalar_type = 1;
                             for (self.value) |s| {
                                 res *= s;
                             }
-                            return .init(res);
+                            return res;
                         },
                         .Min => {
+                            assert(self.value.len > 0);
                             var min: scalar_type = self.value[0];
-                            if (self.value.len == 1) return .init(min);
                             for (self.value[1..]) |s| {
                                 min = @min(min, s);
                             }
-                            return .init(min);
+                            return min;
                         },
                         .Max => {
+                            assert(self.value.len > 0);
                             var max: scalar_type = self.value[0];
-                            if (self.value.len == 1) return .init(max);
                             for (self.value[1..]) |s| {
                                 max = @max(max, s);
                             }
-                            return .init(max);
+                            return max;
                         },
                         else => @compileError("Unsupported reduce operator, supported operator are `Add`, `Mul`, `Min`, `Max`."),
                     }
                 },
             }
+        }
+
+        // Result type of `reduce(op)`. `Add`/`Min`/`Max` keep the unit; `Mul` over n
+        // elements has unit U^n, so n must be comptime-known (vector/array) unless
+        // the unit is dimensionless (U^n == U).
+        fn ReduceType(comptime op: std.builtin.ReduceOp) type {
+            return switch (op) {
+                .Mul => switch (inner_type) {
+                    .scalar => Self,
+                    .vector => Quantity(getInnerTypeScalarType(T), U.pow(@typeInfo(T).vector.len)),
+                    .array => Quantity(getInnerTypeScalarType(T), U.pow(@typeInfo(T).array.len)),
+                    .slice => if (U.isDimensionless())
+                        Quantity(getInnerTypeScalarType(T), U)
+                    else
+                        @compileError("reduce(.Mul) on a slice needs a dimensionless unit: the unit U^len depends on the runtime length."),
+                },
+                else => Quantity(getInnerTypeScalarType(T), U),
+            };
+        }
+
+        /// Reduces a multi-element quantity to a single scalar quantity using the given
+        /// operation. Supports `Add`, `Mul`, `Min`, `Max`. A scalar quantity reduces to itself.
+        ///
+        /// - `Add`, `Min`, `Max` keep the unit `U`.
+        /// - `Mul` over `n` elements has unit `U^n`: for vectors and arrays `n` is the
+        ///   comptime length; for slices the length is only known at runtime, so `Mul` is
+        ///   a compile error unless `U` is dimensionless.
+        ///
+        /// On an empty slice, `Add` returns 0 and `Mul` returns 1 (the neutral elements),
+        /// while `Min` and `Max` assert that the slice is not empty.
+        pub fn reduce(self: Self, comptime op: std.builtin.ReduceOp) ReduceType(op) {
+            return .init(self.reduceValue(op));
         }
 
         /// Dot product with `other`: element-wise multiply then sum, returning a
@@ -1060,7 +1048,7 @@ pub fn Quantity(comptime T: type, comptime U: Unit) type {
                 .scalar => return self.mul(other),
                 .vector, .array => return self.mul(other).reduce(.Add),
                 .slice => {
-                    const sum: getInnerTypeScalarType(T) = 0;
+                    var sum: getInnerTypeScalarType(T) = 0;
                     for (self.value, other.value) |s, o| {
                         sum += s * o;
                     }
@@ -1166,8 +1154,8 @@ pub fn Quantity(comptime T: type, comptime U: Unit) type {
         pub fn toIntoWithEquivalency(self: Self, comptime unit_type: Unit, out: *Quantity(T, unit_type), comptime equivalency: Equivalency, args: anytype) void {
             switch (inner_type) {
                 .slice => {
-                    if (bultin.mode == .Debug or bultin.mode == .ReleaseSafe) {
-                        std.debug.assert(self.value.ptr != out.value.ptr);
+                    if (builtin.mode == .Debug or builtin.mode == .ReleaseSafe) {
+                        assert(self.value.ptr != out.value.ptr);
                     }
                     equivalency.convertInto(T, U, self, unit_type, out, args);
                 },
@@ -1175,35 +1163,26 @@ pub fn Quantity(comptime T: type, comptime U: Unit) type {
             }
         }
 
-        // Decomposes the unit into base units of the given `system` (e.g. expanding
-        /// `N` into `kg·m·s⁻²`), scaling the value by `U.scale` so the physical
-        /// magnitude is preserved. Slices use `decomposeInto`.
+        /// Decomposes the quantity into the base units of the given `system` (e.g.
+        /// expanding `N` into `kg m s-2`). Equivalent to `self.to(U.decompose(system))`:
+        /// the value is converted through `to`, so the target system's scale and any
+        /// affine offset are applied (20 degC becomes 293.15 K, 1 erg in CGS stays
+        /// 1 cm2 g s-2). Compile error if `system` has no base unit for one of the
+        /// quantity's dimensions. Slices use `decomposeInto`.
         pub fn decompose(self: Self, comptime system: System) Quantity(T, U.decompose(system)) {
-            switch (inner_type) {
-                .scalar, .vector => return .init(self.value * U.scale),
-                .array => {
-                    var new_arr = self.value;
-                    for (&new_arr) |*n| {
-                        n.* *= U.scale;
-                    }
-                    return .init(new_arr);
-                },
-                .slice => @compileError("Cannot convert Slice with decompose, use decomposeInto instead."),
-            }
+            return self.to(U.decompose(system));
         }
 
-        /// Buffer-output variant of `decompose`, writing into `out`. Required form
-        /// for slices.
+        /// Buffer-output variant of `decompose`, writing into `out` via `toInto`.
+        /// Required form for slices.
         pub fn decomposeInto(self: Self, comptime system: System, out: *Quantity(T, U.decompose(system))) void {
-            for (self.value, out.value) |s, *buf| {
-                buf.* = s * U.scale;
-            }
+            return self.toInto(U.decompose(system), out);
         }
 
         // Prints a single float, switching to scientific notation for very large or
         // very small magnitudes and using decimal notation otherwise.
         fn printQuantityFloat(writer: *std.Io.Writer, comptime Ty: type, value: Ty) std.Io.Writer.Error!void {
-            if (@abs(value) > 100000 or @abs(value) < 1e-3) {
+            if (value != 0 and (@abs(value) > 100000 or @abs(value) < 1e-3)) {
                 try writer.print("{e}", .{value});
             } else {
                 try writer.print("{d}", .{value});
@@ -1504,13 +1483,13 @@ test "sub scalar methods" {
     try testing.expectApproxEqAbs(30, sub_1.value, 1e-15);
     try testing.expectEqual(si.Hz, sub_1.getUnit());
 
-    var q3: Quantity([3]f32, si.m) = .init(.{ 10, 9, 8 });
+    var q3: Quantity([3]f32, si.Hz) = .init(.{ 10, 9, 8 });
     q3.subScalarInPlace(q2);
     try zatest.expectApproxEqAbsIter([_]f32{ 8, 7, 6 }, q3.value, 1e-15);
 
     var buf: [2]f64 = undefined;
-    var out: Quantity([]f64, si.F) = .init(&buf);
-    const q4: Quantity([]f64, si.F) = .init(@constCast(&[_]f64{ 15, 25 }));
+    var out: Quantity([]f64, si.Hz) = .init(&buf);
+    const q4: Quantity([]f64, si.Hz) = .init(@constCast(&[_]f64{ 15, 25 }));
     q4.subScalarInto(q2, &out);
     try zatest.expectApproxEqAbsIter(@constCast(&[_]f64{ 13, 23 }), out.value, 1e-15);
 }
@@ -1943,7 +1922,7 @@ test "reduce" {
     const q2: Quantity(@Vector(3, f32), si.mas) = .init(.{ 2, -4, 10 });
     const q2_red = q2.reduce(.Mul);
     try testing.expectApproxEqAbs(-80, q2_red.value, 1e-15);
-    try testing.expectEqual(si.mas, @TypeOf(q2_red).unit);
+    try testing.expectEqual(si.mas.pow(3), @TypeOf(q2_red).unit);
 
     // Min
     const q3: Quantity([2]f32, si.m) = .init(.{ 4.06, 12.32 });
