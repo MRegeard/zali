@@ -92,6 +92,13 @@ pub fn Quantity(comptime T: type, comptime U: Unit) type {
             else => @compileError("Unsupported type for Quantity value type T, got " ++ @typeName(T) ++ " ."),
         };
 
+        const Mask = switch (inner_type) {
+            .scalar => bool,
+            .vector => @Vector(@typeInfo(T).vector.len, bool),
+            .array => [@typeInfo(T).array.len]bool,
+            .slice => []bool,
+        };
+
         /// The stored value, in units of `U`.
         value: T,
 
@@ -1163,6 +1170,286 @@ pub fn Quantity(comptime T: type, comptime U: Unit) type {
             }
         }
 
+        /// Returns the value of quantity after conversion to `unit_type`.
+        /// Equivalent of `self.to(unit_type).value`.
+        pub fn toValue(self: Self, comptime unit_type: Unit) T {
+            return self.to(unit_type).value;
+        }
+
+        /// Converts to `unit_type` and writes the raw values into the caller-provided
+        /// buffer `out` (same storage type `T`, e.g. a plain `[]f64`). Required form
+        /// for slices. Equivalent to `toInto` without building an output `Quantity`.
+        pub fn toValueInto(self: Self, comptime unit_type: Unit, out: T) void {
+            var q: Quantity(T, unit_type) = .init(out);
+            self.toInto(unit_type, &q);
+        }
+
+        /// Returns the raw value after converting to `unit_type` with `equivalency`.
+        /// Equivalent to `self.toWithEquivalency(unit_type, equivalency, args).value`.
+        pub fn toValueWithEquivalency(self: Self, comptime unit_type: Unit, comptime equivalency: Equivalency, args: anytype) T {
+            return self.toWithEquivalency(unit_type, equivalency, args).value;
+        }
+
+        /// Equivalency variant of `toValueInto`: converts across dimensions with
+        /// `equivalency` and writes the raw values into `out`. `out` must not alias
+        /// `self`'s buffer.
+        pub fn toValueIntoWithEquivalency(self: Self, comptime unit_type: Unit, out: T, comptime equivalency: Equivalency, args: anytype) void {
+            var q: Quantity(T, unit_type) = .init(out);
+            self.toIntoWithEquivalency(unit_type, &q, equivalency, args);
+        }
+
+        // `other` must be in exactly the same unit, and either be the same type as
+        // `self` (element-wise) or a scalar quantity (broadcast). Returns whether
+        // `other` is broadcast.
+        fn checkCompareOperand(comptime Other: type) bool {
+            utils.assertIsQuantity(Other);
+            if (!Other.unit.eqlExact(U)) @compileError("Comparison requires `other` to have the same `unit` as `self`.");
+            if (@typeInfo(Other.value_type) == .float) return true;
+            if (Other != Self) @compileError("Comparison requires `other` to have the same type as `self`, or be a scalar quantity.");
+            return false;
+        }
+
+        fn cmpVec(a: anytype, comptime op: math.CompareOperator, b: @TypeOf(a)) @Vector(@typeInfo(@TypeOf(a)).vector.len, bool) {
+            return switch (op) {
+                .eq => a == b,
+                .neq => a != b,
+                .lt => a < b,
+                .lte => a <= b,
+                .gt => a > b,
+                .gte => a >= b,
+            };
+        }
+
+        /// Element-wise comparison `self op other`. `other` is a quantity of the same
+        /// type (compared element by element) or a scalar quantity in the same unit
+        /// (compared against every element). Slices use `compareInto`.
+        pub fn compare(self: Self, comptime op: math.CompareOperator, other: anytype) Mask {
+            const broadcast = comptime checkCompareOperand(@TypeOf(other));
+            switch (inner_type) {
+                .scalar => return math.compare(self.value, op, @as(T, @floatCast(other.value))),
+                .vector => {
+                    const o: T = if (broadcast) @splat(@floatCast(other.value)) else other.value;
+                    return cmpVec(self.value, op, o);
+                },
+                .array => {
+                    var mask: Mask = undefined;
+                    for (&mask, self.value, 0..) |*m, s, i| {
+                        const o: getInnerTypeScalarType(T) = if (broadcast) @floatCast(other.value) else other.value[i];
+                        m.* = math.compare(s, op, o);
+                    }
+                    return mask;
+                },
+                .slice => @compileError("Cannot compare Slice, use compareInto instead."),
+            }
+        }
+
+        /// Buffer-output variant of `compare`, writing one `bool` per element into
+        /// `out`. Required form for slices.
+        pub fn compareInto(self: Self, comptime op: math.CompareOperator, other: anytype, out: []bool) void {
+            const broadcast = comptime checkCompareOperand(@TypeOf(other));
+            switch (inner_type) {
+                .slice => for (out, self.value, 0..) |*m, s, i| {
+                    const o: getInnerTypeScalarType(T) = if (broadcast) @floatCast(other.value) else other.value[i];
+                    m.* = math.compare(s, op, o);
+                },
+                .scalar => out[0] = self.compare(op, other),
+                .vector => out[0..@typeInfo(T).vector.len].* = self.compare(op, other),
+                .array => out[0..@typeInfo(T).array.len].* = self.compare(op, other),
+            }
+        }
+
+        /// Three-way comparison of two scalar quantities in the same unit.
+        pub fn order(self: Self, other: anytype) math.Order {
+            if (inner_type != .scalar) @compileError("`order` is only defined for scalar quantities; use `compare` for element-wise comparisons.");
+            _ = comptime checkCompareOperand(@TypeOf(other));
+            return math.order(self.value, @as(T, @floatCast(other.value)));
+        }
+
+        /// Element-wise strict equality between `self` and `other`.
+        /// See `compare`.
+        pub fn eql(self: Self, other: anytype) Mask {
+            return self.compare(.eq, other);
+        }
+
+        /// Element-wise inferiority between `self` and `other`.
+        /// See `compare`.
+        pub fn lessThan(self: Self, other: anytype) Mask {
+            return self.compare(.lt, other);
+        }
+
+        /// Element-wise inferiotity or strict equlality between `self` and `other`.
+        /// See `compare`.
+        pub fn lessOrEql(self: Self, other: anytype) Mask {
+            return self.compare(.lte, other);
+        }
+
+        /// Element-wise superiority between `self` and `other`.
+        /// See `compare`.
+        pub fn greaterThan(self: Self, other: anytype) Mask {
+            return self.compare(.gt, other);
+        }
+
+        /// Element-wise superiority or strict equlatiy between `self` and `other`.
+        /// See `compare`.
+        pub fn greaterOrEql(self: Self, other: anytype) Mask {
+            return self.compare(.gte, other);
+        }
+
+        // Scalar closeness test, same formula as numpy's `isclose`.
+        fn isClose(comptime F: type, a: F, b: F, atol: F, rtol: F) bool {
+            return @abs(a - b) <= atol + rtol * @abs(b);
+        }
+
+        /// Element-wise approximate equality: `|self - other| <= atol + rtol * |other|`
+        /// (same definition as numpy/astropy `isclose`). `other` follows the same rules
+        /// as `compare`: same type (element-wise) or a scalar quantity in the same unit
+        /// (broadcast). `atol` is a scalar quantity in the same unit as `self`; `rtol`
+        /// is a plain relative tolerance (e.g. `1e-9`). Slices use `approxEqlInto`.
+        pub fn approxEql(self: Self, other: anytype, atol: anytype, rtol: getInnerTypeScalarType(T)) Mask {
+            const broadcast = comptime checkCompareOperand(@TypeOf(other));
+            comptime {
+                utils.assertIsScalarQuantity(@TypeOf(atol));
+                if (!@TypeOf(atol).unit.eqlExact(U)) @compileError("`atol` must have the same `unit` as `self`.");
+            }
+            const F = getInnerTypeScalarType(T);
+            const a: F = @floatCast(atol.value);
+            switch (inner_type) {
+                .scalar => return isClose(F, self.value, @floatCast(other.value), a, rtol),
+                .vector => {
+                    const o: T = if (broadcast) @splat(@floatCast(other.value)) else other.value;
+                    const atol_v: T = @splat(a);
+                    const rtol_v: T = @splat(rtol);
+                    return @abs(self.value - o) <= atol_v + rtol_v * @abs(o);
+                },
+                .array => {
+                    var mask: Mask = undefined;
+                    for (&mask, self.value, 0..) |*m, s, i| {
+                        const o: F = if (broadcast) @floatCast(other.value) else other.value[i];
+                        m.* = isClose(F, s, o, a, rtol);
+                    }
+                    return mask;
+                },
+                .slice => @compileError("Cannot compare Slice, use approxEqlInto instead."),
+            }
+        }
+
+        /// Buffer-output variant of `approxEql`, writing one `bool` per element into
+        /// `out`. Required form for slices.
+        pub fn approxEqlInto(self: Self, other: anytype, atol: anytype, rtol: getInnerTypeScalarType(T), out: []bool) void {
+            const broadcast = comptime checkCompareOperand(@TypeOf(other));
+            comptime {
+                utils.assertIsScalarQuantity(@TypeOf(atol));
+                if (!@TypeOf(atol).unit.eqlExact(U)) @compileError("`atol` must have the same `unit` as `self`.");
+            }
+            const F = getInnerTypeScalarType(T);
+            const a: F = @floatCast(atol.value);
+            switch (inner_type) {
+                .slice => for (out, self.value, 0..) |*m, s, i| {
+                    const o: F = if (broadcast) @floatCast(other.value) else other.value[i];
+                    m.* = isClose(F, s, o, a, rtol);
+                },
+                .scalar => out[0] = self.approxEql(other, atol, rtol),
+                .vector => out[0..@typeInfo(T).vector.len].* = self.approxEql(other, atol, rtol),
+                .array => out[0..@typeInfo(T).array.len].* = self.approxEql(other, atol, rtol),
+            }
+        }
+
+        /// Returns a new Quantity whose value is the absolute of `self.value`.
+        /// The unit is preserved. Not available for slice value types, which have no
+        /// backing buffer to return into — use `absInPlace` or `absInto` for those.
+        pub fn abs(self: Self) Self {
+            switch (inner_type) {
+                .scalar, .vector => return .init(@abs(self.value)),
+                .array => {
+                    var arr: T = undefined;
+                    for (self.value, &arr) |v, *a| {
+                        a.* = @abs(v);
+                    }
+                    return .init(arr);
+                },
+                .slice => {
+                    @compileError("Cannot abs slice, use absInto instead.");
+                },
+            }
+        }
+
+        /// Apply abs to every component of `self` in place. Works for all value types,
+        /// including slices. The unit is unchanged.
+        pub fn absInPlace(self: *Self) void {
+            switch (inner_type) {
+                .scalar, .vector => self.value = @abs(self.value),
+                .array => {
+                    for (&self.value) |*v| {
+                        v.* = @abs(v.*);
+                    }
+                },
+                .slice => {
+                    for (self.value) |*v| {
+                        v.* = @abs(v.*);
+                    }
+                },
+            }
+        }
+
+        /// Writes the component-wise abs of `self` into `out`, preserving the unit.
+        /// For slices, `self` and `out` must have equal length; they may alias (the
+        /// operation is element-wise). Non-slice types delegate to `abs`.
+        pub fn absInto(self: Self, out: *Self) void {
+            switch (inner_type) {
+                .slice => {
+                    for (self.value, out.value) |v, *o| {
+                        o.* = @abs(v);
+                    }
+                },
+                else => out.value = self.abs().value,
+            }
+        }
+
+        /// Inverse the Quantity. Equivalent to `self.pow(-1)`.
+        /// Not available for slice value, use `invInto` instead.
+        pub fn inv(self: Self) Quantity(T, U.pow(-1)) {
+            switch (inner_type) {
+                .scalar => return .init(1.0 / self.value),
+                .vector => {
+                    const ones: T = @splat(1.0);
+                    return .init(ones / self.value);
+                },
+                .array => {
+                    var arr: T = undefined;
+                    for (self.value, &arr) |v, *a| {
+                        a.* = 1.0 / v;
+                    }
+                    return .init(arr);
+                },
+                .slice => @compileError("Cannot inv slice, use invInto instead."),
+            }
+        }
+
+        /// Inverse the Quantity into the `out` Quantity. Delegate to `inv`
+        /// for non-slice value. Equivalent to `self.powInto(-1, out)`.
+        pub fn invInto(self: Self, out: *Quantity(T, U.pow(-1))) void {
+            switch (inner_type) {
+                .slice => {
+                    for (self.value, out.value) |v, *o| {
+                        o.* = 1.0 / v;
+                    }
+                },
+                else => out.value = self.inv().value,
+            }
+        }
+
+        /// Square the Quantity. Equivalent to `self.pow(2)`.
+        /// Not available for slice value, use `squareInto` instead.
+        pub fn square(self: Self) Quantity(T, U.pow(2)) {
+            return self.pow(2);
+        }
+
+        /// Square the Quantity into the `out` Quantity. Delegate to `square`
+        /// for non-slice value. Equivalent to `self.powInto(2, out)`.
+        pub fn squareInto(self: Self, out: *Quantity(T, U.pow(2))) void {
+            return self.powInto(2, out);
+        }
+
         /// Decomposes the quantity into the base units of the given `system` (e.g.
         /// expanding `N` into `kg m s-2`). Equivalent to `self.to(U.decompose(system))`:
         /// the value is converted through `to`, so the target system's scale and any
@@ -1911,6 +2198,37 @@ test "toInto" {
     try testing.expectEqualSlices(f64, &[2]f64{ 100, 200 }, q2.value);
 }
 
+test "toValue methods" {
+    const q1: Quantity(f64, si.m) = .init(2);
+    try testing.expectEqual(200, q1.toValue(si.cm));
+
+    const q2: Quantity([2]f64, si.Hz) = .init(.{ 1, 2 });
+    try zatest.expectApproxEqAbsIter([_]f64{ 2.99792458e+08, 1.49896229e+08 }, q2.toValueWithEquivalency(si.m, .spectral, .{}), 1e-8);
+
+    const q3: Quantity([]f32, si.g) = .init(@constCast(&[1]f32{3}));
+    var arr: [1]f32 = undefined;
+    q3.toValueInto(si.kg, &arr);
+    try testing.expectApproxEqAbs(0.003, arr[0], 1e-15);
+
+    const q4: Quantity([]f64, si.g) = .init(@constCast(&[_]f64{ 10, 43 }));
+    var arr2: [2]f64 = undefined;
+    q4.toValueIntoWithEquivalency(si.J, &arr2, .mass_energy, .{});
+    try zatest.expectApproxEqRelIter([_]f64{ 8.98755179e+14, 3.86464727e+15 }, arr2, 1e-8);
+}
+
+test "reduceValue" {
+    const q1: Quantity([3]f32, si.m) = .init(.{ 2, 4, 56 });
+    const red_add = q1.reduceValue(.Add);
+    const red_mul = q1.reduceValue(.Mul);
+    const red_min = q1.reduceValue(.Min);
+    const red_max = q1.reduceValue(.Max);
+
+    try testing.expectEqual(62, red_add);
+    try testing.expectEqual(448, red_mul);
+    try testing.expectEqual(2, red_min);
+    try testing.expectEqual(56, red_max);
+}
+
 test "reduce" {
     // Add
     const q1: Quantity(f32, si.AA) = .init(23);
@@ -1936,6 +2254,182 @@ test "reduce" {
     const q4_red: Quantity(f64, si.C) = q4.reduce(.Max);
     try testing.expectApproxEqAbs(123.3214, q4_red.value, 1e-15);
     try testing.expectEqual(si.C, @TypeOf(q4_red).unit);
+}
+
+test "abs methods" {
+    // scalar
+    const q1: Quantity(f64, si.m) = .init(-3.5);
+    const q1_abs = q1.abs();
+    try testing.expectEqual(3.5, q1_abs.value);
+    try testing.expectEqual(si.m, q1_abs.getUnit());
+    try testing.expectEqual(-3.5, q1.value); // original untouched
+
+    // vector
+    const q2: Quantity(@Vector(3, f32), si.s) = .init(.{ -1, 0, 2 });
+    try testing.expectEqual(@Vector(3, f32){ 1, 0, 2 }, q2.abs().value);
+
+    // array
+    const q3: Quantity([2]f64, si.kg) = .init(.{ 4, -6 });
+    try zatest.expectApproxEqAbsIter([2]f64{ 4, 6 }, q3.abs().value, 1e-15);
+
+    // absInPlace (array)
+    var q4: Quantity([2]f64, si.kg) = .init(.{ -4, 6 });
+    q4.absInPlace();
+    try zatest.expectApproxEqAbsIter([2]f64{ 4, 6 }, q4.value, 1e-15);
+
+    // absInPlace (slice)
+    var buf5: [3]f64 = .{ -7, 8, -9 };
+    var q5: Quantity([]f64, si.Hz) = .init(&buf5);
+    q5.absInPlace();
+    try zatest.expectApproxEqAbsIter(@constCast(&[3]f64{ 7, 8, 9 }), q5.value, 1e-15);
+
+    // absInto (slice, distinct buffers)
+    const q6: Quantity([]f64, si.Hz) = .init(@constCast(&[3]f64{ -1, 2, -3 }));
+    var buf6: [3]f64 = undefined;
+    var q6_abs: Quantity([]f64, si.Hz) = .init(&buf6);
+    q6.absInto(&q6_abs);
+    try zatest.expectApproxEqAbsIter(@constCast(&[3]f64{ 1, 2, 3 }), q6_abs.value, 1e-15);
+    try testing.expectEqual(si.Hz, q6_abs.getUnit());
+}
+
+test "inv methods" {
+    // scalar
+    const q1: Quantity(f64, si.s) = .init(4);
+    const q1_inv = q1.inv();
+    try testing.expectEqual(0.25, q1_inv.value);
+    try testing.expectEqual(si.s.pow(-1), @TypeOf(q1_inv).unit);
+
+    // inverse of zero is inf (IEEE), no panic
+    const zero: Quantity(f64, si.s) = .init(0);
+    try testing.expect(math.isPositiveInf(zero.inv().value));
+
+    // vector
+    const q2: Quantity(@Vector(2, f32), si.m) = .init(.{ 2, -0.5 });
+    const q2_inv = q2.inv();
+    try testing.expectEqual(@Vector(2, f32){ 0.5, -2 }, q2_inv.value);
+    try testing.expectEqual(si.m.pow(-1), @TypeOf(q2_inv).unit);
+
+    // array
+    const q3: Quantity([3]f64, si.Hz) = .init(.{ 1, 2, 8 });
+    const q3_inv = q3.inv();
+    try zatest.expectApproxEqAbsIter([3]f64{ 1, 0.5, 0.125 }, q3_inv.value, 1e-15);
+    try testing.expectEqual(si.Hz.pow(-1), @TypeOf(q3_inv).unit);
+
+    // invInto (slice)
+    const q4: Quantity([]f64, si.s) = .init(@constCast(&[2]f64{ 4, 10 }));
+    var buf: [2]f64 = undefined;
+    var q4_inv: Quantity([]f64, si.s.pow(-1)) = .init(&buf);
+    q4.invInto(&q4_inv);
+    try zatest.expectApproxEqAbsIter(@constCast(&[2]f64{ 0.25, 0.1 }), q4_inv.value, 1e-15);
+}
+
+test "compare methods scalar" {
+    const a: Quantity(f64, si.m) = .init(2);
+    const b: Quantity(f32, si.m) = .init(3); // other float type, same unit
+    const c: Quantity(f64, si.m) = .init(2);
+
+    try testing.expect(!a.eql(b));
+    try testing.expect(a.eql(c));
+    try testing.expect(a.lessThan(b));
+    try testing.expect(!a.lessThan(c));
+    try testing.expect(a.lessOrEql(c));
+    try testing.expect(!a.greaterThan(b));
+    try testing.expect(b.greaterThan(a));
+    try testing.expect(a.greaterOrEql(c));
+    try testing.expect(a.compare(.neq, b));
+
+    try testing.expectEqual(math.Order.lt, a.order(b));
+    try testing.expectEqual(math.Order.gt, b.order(a));
+    try testing.expectEqual(math.Order.eq, a.order(c));
+}
+
+test "compare methods vector" {
+    const v: Quantity(@Vector(3, f64), si.s) = .init(.{ 1, 2, 3 });
+    const w: Quantity(@Vector(3, f64), si.s) = .init(.{ 1, 5, 0 });
+    const s: Quantity(f32, si.s) = .init(2);
+
+    // element-wise against the same type
+    try testing.expectEqual(@Vector(3, bool){ true, false, false }, v.eql(w));
+    try testing.expectEqual(@Vector(3, bool){ false, true, false }, v.lessThan(w));
+    try testing.expectEqual(@Vector(3, bool){ true, true, false }, v.lessOrEql(w));
+    try testing.expectEqual(@Vector(3, bool){ false, false, true }, v.greaterThan(w));
+    try testing.expectEqual(@Vector(3, bool){ true, false, true }, v.greaterOrEql(w));
+
+    // broadcast against a scalar quantity
+    try testing.expectEqual(@Vector(3, bool){ false, true, false }, v.eql(s));
+    try testing.expectEqual(@Vector(3, bool){ true, false, false }, v.lessThan(s));
+    try testing.expectEqual(@Vector(3, bool){ false, false, true }, v.greaterThan(s));
+}
+
+test "compare methods array" {
+    const a: Quantity([3]f32, si.kg) = .init(.{ 1, 2, 3 });
+    const b: Quantity([3]f32, si.kg) = .init(.{ 3, 2, 1 });
+    const s: Quantity(f64, si.kg) = .init(2);
+
+    try testing.expectEqual([3]bool{ false, true, false }, a.eql(b));
+    try testing.expectEqual([3]bool{ true, false, false }, a.lessThan(b));
+    try testing.expectEqual([3]bool{ false, false, true }, a.greaterThan(b));
+    try testing.expectEqual([3]bool{ true, true, false }, a.lessOrEql(s));
+    try testing.expectEqual([3]bool{ false, true, true }, a.greaterOrEql(s));
+}
+
+test "compareInto" {
+    // slice against a scalar (broadcast)
+    var buf: [3]f64 = .{ 1, 2, 3 };
+    const q1: Quantity([]f64, si.m) = .init(&buf);
+    const s: Quantity(f64, si.m) = .init(2);
+    var out: [3]bool = undefined;
+    q1.compareInto(.gte, s, &out);
+    try testing.expectEqual([3]bool{ false, true, true }, out);
+
+    // slice against a slice of the same type
+    var buf2: [3]f64 = .{ 3, 2, 1 };
+    const q2: Quantity([]f64, si.m) = .init(&buf2);
+    q1.compareInto(.lt, q2, &out);
+    try testing.expectEqual([3]bool{ true, false, false }, out);
+
+    // non-slice storage delegates to `compare`
+    const q3: Quantity([2]f64, si.m) = .init(.{ 1, 5 });
+    var out2: [2]bool = undefined;
+    q3.compareInto(.eq, s, &out2);
+    try testing.expectEqual([2]bool{ false, false }, out2);
+}
+
+test "approxEql" {
+    const zero_m: Quantity(f64, si.m) = .init(0);
+    const atol_m: Quantity(f64, si.m) = .init(1e-6);
+
+    // scalar: absolute tolerance, other float type
+    const a: Quantity(f64, si.m) = .init(1.0);
+    const b: Quantity(f32, si.m) = .init(1.0000001);
+    try testing.expect(a.approxEql(b, atol_m, 0));
+    try testing.expect(!a.approxEql(b, zero_m, 0));
+
+    // scalar: relative tolerance
+    const big: Quantity(f64, si.m) = .init(1e9);
+    const big2: Quantity(f64, si.m) = .init(1e9 + 1);
+    try testing.expect(big.approxEql(big2, zero_m, 1e-8));
+    try testing.expect(!big.approxEql(big2, zero_m, 1e-10));
+
+    // vector, element-wise
+    const v: Quantity(@Vector(3, f64), si.m) = .init(.{ 1, 2, 3 });
+    const w: Quantity(@Vector(3, f64), si.m) = .init(.{ 1.0000000001, 2.1, 3 });
+    try testing.expectEqual(@Vector(3, bool){ true, false, true }, v.approxEql(w, zero_m, 1e-9));
+
+    // array, broadcast against a scalar
+    const arr: Quantity([3]f64, si.m) = .init(.{ 100, 100.0001, 101 });
+    const hundred: Quantity(f64, si.m) = .init(100);
+    try testing.expectEqual([3]bool{ true, true, false }, arr.approxEql(hundred, zero_m, 1e-5));
+}
+
+test "approxEqlInto" {
+    const zero_m: Quantity(f64, si.m) = .init(0);
+    var buf: [3]f64 = .{ 100, 100.0001, 101 };
+    const q: Quantity([]f64, si.m) = .init(&buf);
+    const hundred: Quantity(f64, si.m) = .init(100);
+    var out: [3]bool = undefined;
+    q.approxEqlInto(hundred, zero_m, 1e-5, &out);
+    try testing.expectEqual([3]bool{ true, true, false }, out);
 }
 
 test "decompose" {
