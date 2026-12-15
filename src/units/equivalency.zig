@@ -2094,7 +2094,7 @@ pub const Equivalency = enum {
     /// switch compiles only the chosen branch, which is why equivalencies that take
     /// no `args` never see the (possibly empty) tuple. The `args` tuple is forwarded
     /// only to the equivalencies that require it.
-    pub fn convertInto(comptime self: Self, comptime T: type, comptime U_in: Unit, input_quantity: *const Quantity(T, U_in), comptime U_out: Unit, out: *Quantity(T, U_out), args: anytype) void {
+    pub fn convertInto(comptime self: Self, comptime T: type, comptime U_in: Unit, input_quantity: Quantity(T, U_in), comptime U_out: Unit, out: *Quantity(T, U_out), args: anytype) void {
         const ArgsType = @TypeOf(args);
         const args_type_info = @typeInfo(ArgsType);
         if (args_type_info != .@"struct") {
